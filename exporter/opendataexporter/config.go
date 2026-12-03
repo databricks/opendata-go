@@ -33,6 +33,12 @@ type Config struct {
 	FlushSizeBytes int               `mapstructure:"flush_size_bytes"`
 	Compression    string            `mapstructure:"compression"`
 
+	// AckDeadline, when > 0, fails (rather than acks) a batch whose manifest
+	// commit lands more than this long after the batch began. Forwarded to
+	// `buffer.ProducerConfig.AckDeadline`. Must be below the consumer's
+	// gc_grace_period minus clock skew. Default 0 (disabled).
+	AckDeadline time.Duration `mapstructure:"ack_deadline"`
+
 	// UploadConcurrency caps the number of object_store upload workers
 	// running in parallel. Forwarded to `buffer.ProducerConfig.UploadConcurrency`
 	// at Start; the producer default is 1 (serial upload).
@@ -116,6 +122,9 @@ func (c *Config) Validate() error {
 	}
 	if c.ManifestPath == "" {
 		return fmt.Errorf("manifest_path is required")
+	}
+	if c.AckDeadline < 0 {
+		return fmt.Errorf("ack_deadline must not be negative")
 	}
 	if c.FlushInterval <= 0 {
 		return fmt.Errorf("flush_interval must be greater than zero")

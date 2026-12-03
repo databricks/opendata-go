@@ -193,6 +193,14 @@ type encodedBatch struct {
 	byteCost          int64 // budget reservation carried for release on terminal outcome
 }
 
+// now returns the producer clock (time.Now unless a test overrides it).
+func (p *Producer) now() time.Time {
+	if p.config.now != nil {
+		return p.config.now()
+	}
+	return time.Now()
+}
+
 // Producer accepts opaque byte entries, batches them, and flushes to object
 // storage on size or time thresholds.
 type Producer struct {
@@ -621,7 +629,7 @@ func (p *Producer) encoderPool() {
 // later batches" rule.
 func (p *Producer) encoder() {
 	for pb := range p.pendingCh {
-		pipelineStartedAt := time.Now()
+		pipelineStartedAt := p.now()
 		busy := p.encodeWorkersBusy.Add(1)
 		if p.config.Observer != nil {
 			p.config.Observer.OnWorkersBusy(StageEncode, int(busy))
@@ -934,10 +942,11 @@ func (p *Producer) manifestCommitter() {
 		var (
 			totalConflicts int
 			err            error
+			st             enqueueState // shared across attempts so retries dedup
 		)
 		for attempt := 0; attempt < manifestMaxAttempts; attempt++ {
 			var c int
-			c, err = p.enqueuer.enqueueBatch(p.shutdownCtx, items)
+			c, err = p.enqueuer.enqueueBatch(p.shutdownCtx, items, &st)
 			totalConflicts += c
 			if err == nil {
 				return totalConflicts, nil
@@ -1035,7 +1044,14 @@ func (p *Producer) manifestCommitter() {
 			if casErr != nil {
 				groupOutcome = OutcomeManifestFailed
 			}
+			casDone := p.now()
 			for _, uc := range group {
+				if casErr == nil && p.config.AckDeadline > 0 &&
+					casDone.Sub(uc.eb.pipelineStartedAt) > p.config.AckDeadline {
+					// Committed too late to ack safely (see AckDeadline).
+					resolve(uc, ErrAckDeadlineExceeded, OutcomeManifestFailed)
+					continue
+				}
 				resolve(uc, casErr, groupOutcome)
 			}
 			for _, pr := range failed {

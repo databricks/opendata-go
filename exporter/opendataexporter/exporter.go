@@ -105,6 +105,7 @@ func (e *openDataExporter) Start(ctx context.Context, _ component.Host) error {
 	producerConfig.MaxInFlightBytes = e.config.MaxInFlightBytes
 	producerConfig.ManifestAppendBatchSize = e.config.ManifestAppendBatchSize
 	producerConfig.BatchCompression = compression
+	producerConfig.AckDeadline = e.config.AckDeadline
 	producerConfig.Observer = e.telemetry
 
 	e.producer = buffer.NewProducer(store, producerConfig)
