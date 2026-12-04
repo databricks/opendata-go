@@ -101,6 +101,20 @@ type ProducerConfig struct {
 	// ManifestInitialBackoff is the first retry delay for manifest
 	// write failures. Default 100 ms.
 	ManifestInitialBackoff time.Duration
+
+	// AckDeadline bounds how long after a batch's pipeline start (encode,
+	// before upload) its manifest CAS may succeed and still be acked. If
+	// the CAS lands later, the batch's watchers resolve with
+	// ErrAckDeadlineExceeded instead of success: the client retries, and
+	// the entry stays in the manifest and may be delivered as an unacked
+	// duplicate. This keeps an acked batch's data object from being
+	// garbage-collected before the consumer reads it. Must be less than
+	// the consumer's gc_grace_period (default 10 min) minus clock skew.
+	// Default 0 disables the check (acks regardless of age).
+	AckDeadline time.Duration
+
+	// now is a test seam for the clock; nil means time.Now.
+	now func() time.Time
 }
 
 // DefaultProducerConfig returns a ProducerConfig with sensible defaults.

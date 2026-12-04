@@ -28,6 +28,11 @@ var (
 	// in-flight watchers resolve with it. Recovery requires
 	// constructing a fresh Producer.
 	ErrProducerHalted = errors.New("producer halted")
+
+	// ErrAckDeadlineExceeded indicates the batch's manifest CAS succeeded
+	// later than ProducerConfig.AckDeadline after the batch began. The
+	// entry may still be delivered; the caller should retry.
+	ErrAckDeadlineExceeded = errors.New("ack deadline exceeded")
 )
 
 func storageErr(msg string) error {

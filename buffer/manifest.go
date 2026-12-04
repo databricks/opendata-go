@@ -306,17 +306,71 @@ type enqueueItem struct {
 	Metadata []QueueMetadata
 }
 
+// enqueueState carries dedup state across the attempts of one logical
+// enqueue (internal CAS retries and casWithRetry's outer retries). The zero
+// value is ready to use; reuse one value for all attempts of the same items.
+type enqueueState struct {
+	seen     bool   // first manifest read recorded
+	seqFloor uint64 // next_sequence at the first read; our entries have sequence >= seqFloor
+}
+
+// dropPresent removes items whose Location already appears in the manifest
+// among entries with sequence >= floor. An earlier attempt of ours may have
+// been applied even though we saw an error (lost reply, SDK resend answered
+// with 412), so re-appending would duplicate entries. Locations are unique
+// per upload, so Location identifies the item.
+//
+// Cost: decodes the whole entries region (O(manifest size)); it only runs on
+// retries, never on the first read, so the clean path stays O(1) append.
+//
+// Limitation: if our entry was appended AND dequeued by the consumer before
+// this re-read, it is no longer in the manifest and cannot be detected here;
+// consumer-side dedup handles that case. Entries below floor are ignored, so
+// a shrunken manifest (dequeues) is handled for what remains.
+func dropPresent(m *manifest, floor uint64, items []enqueueItem) ([]enqueueItem, error) {
+	if m.nextSequence <= floor || len(m.data) < mFooterSize {
+		return items, nil
+	}
+	entries, err := DecodeManifestEntries(m.data)
+	if err != nil {
+		return nil, err
+	}
+	present := make(map[string]struct{})
+	for i := range entries {
+		if entries[i].Sequence >= floor {
+			present[entries[i].Location] = struct{}{}
+		}
+	}
+	if len(present) == 0 {
+		return items, nil
+	}
+	remaining := make([]enqueueItem, 0, len(items))
+	for _, it := range items {
+		if _, ok := present[it.Location]; !ok {
+			remaining = append(remaining, it)
+		}
+	}
+	return remaining, nil
+}
+
 // enqueueBatch appends N queue entries to the manifest in **one** CAS
 // round trip, retrying automatically on optimistic concurrency
 // conflicts. All items succeed together or none do — there is no
 // partial-CAS state visible to readers.
 //
+// On every read after the first (st carries the first read's next_sequence
+// across calls), items already present in the manifest are skipped; if all
+// are present the call succeeds without writing. See dropPresent.
+//
 // Returns the number of CAS conflicts that were retried before
 // succeeding (or the final error). Zero items is a no-op (returns 0,
-// nil).
-func (p *manifestEnqueuer) enqueueBatch(ctx context.Context, items []enqueueItem) (int, error) {
+// nil). st may be nil when no cross-call dedup is needed.
+func (p *manifestEnqueuer) enqueueBatch(ctx context.Context, items []enqueueItem, st *enqueueState) (int, error) {
 	if len(items) == 0 {
 		return 0, nil
+	}
+	if st == nil {
+		st = &enqueueState{}
 	}
 	conflicts := 0
 
@@ -326,10 +380,24 @@ func (p *manifestEnqueuer) enqueueBatch(ctx context.Context, items []enqueueItem
 			return conflicts, err
 		}
 
-		for i := range items {
+		toAppend := items
+		if !st.seen {
+			st.seen = true
+			st.seqFloor = m.nextSequence
+		} else {
+			toAppend, err = dropPresent(m, st.seqFloor, items)
+			if err != nil {
+				return conflicts, err
+			}
+			if len(toAppend) == 0 {
+				return conflicts, nil
+			}
+		}
+
+		for i := range toAppend {
 			entry := &QueueEntry{
-				Location: items[i].Location,
-				Metadata: items[i].Metadata,
+				Location: toAppend[i].Location,
+				Metadata: toAppend[i].Metadata,
 			}
 			if err := m.append(entry); err != nil {
 				return conflicts, err
